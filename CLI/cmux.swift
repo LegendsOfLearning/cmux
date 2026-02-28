@@ -1299,6 +1299,70 @@ struct CMUXCLI {
             let response = try sendV1Command("clear_notifications", client: client)
             print(response)
 
+        case "wait":
+            let timeoutStr = optionValue(commandArgs, name: "--timeout")
+            let batchStr = optionValue(commandArgs, name: "--batch")
+            let wsFlag = optionValue(commandArgs, name: "--workspace")
+            let includeSelf = hasFlag(commandArgs, name: "--include-self")
+
+            let overallTimeout: Double = {
+                guard let s = timeoutStr, let v = Double(s), v > 0 else { return 0 }
+                return v
+            }()
+            let batchMs: Int = {
+                guard let s = batchStr, let v = Int(s) else { return 200 }
+                return max(0, v)
+            }()
+
+            let workspaceId: String? = wsFlag != nil ? try resolveWorkspaceId(wsFlag, client: client) : nil
+            let callerSurfaceId: String? = includeSelf ? nil : ProcessInfo.processInfo.environment["CMUX_SURFACE_ID"]
+
+            // Install SIGINT handler to print [] and exit cleanly
+            signal(SIGINT) { _ in
+                print("[]")
+                exit(0)
+            }
+
+            let overallDeadline: Date? = overallTimeout > 0 ? Date().addingTimeInterval(overallTimeout) : nil
+
+            while true {
+                // Calculate server-side poll time (10s default, clamped to remaining time)
+                var pollMs = 10000
+                if let deadline = overallDeadline {
+                    let remaining = deadline.timeIntervalSinceNow
+                    if remaining <= 0 {
+                        print("[]")
+                        break
+                    }
+                    pollMs = min(pollMs, max(100, Int(remaining * 1000)))
+                }
+
+                var params: [String: Any] = [
+                    "poll_timeout_ms": pollMs,
+                    "batch_ms": batchMs,
+                ]
+                if let ws = workspaceId {
+                    params["workspace_id"] = ws
+                }
+                if let sf = callerSurfaceId {
+                    params["exclude_surface_id"] = sf
+                }
+
+                let result = try client.sendV2(method: "notification.wait", params: params)
+                let timedOut = result["timed_out"] as? Bool ?? true
+
+                if !timedOut, let notifications = result["notifications"] as? [[String: Any]], !notifications.isEmpty {
+                    print(jsonString(notifications))
+                    break
+                }
+
+                // Server lease timed out, retry unless overall deadline reached
+                if let deadline = overallDeadline, Date() >= deadline {
+                    print("[]")
+                    break
+                }
+            }
+
         case "claude-hook":
             cliTelemetry.breadcrumb("claude-hook.dispatch")
             do {
@@ -4183,6 +4247,28 @@ struct CMUXCLI {
 
             Clear all queued notifications.
             """
+        case "wait":
+            return """
+            Usage: cmux wait [--timeout <seconds>] [--batch <ms>] [--workspace <id|ref>] [--include-self]
+
+            Block until a new notification arrives. Prints a JSON array of notifications
+            and exits with code 0. If --timeout is reached with no notifications, prints
+            an empty array ([]) and exits with code 0.
+
+            Flags:
+              --timeout <seconds>    Overall wait timeout (default: 0 = wait forever)
+              --batch <ms>           After first notification, wait this long to collect
+                                     more before returning (default: 200)
+              --workspace <id|ref>   Only wait for notifications in this workspace
+              --include-self         Include notifications from the caller's own surface
+                                     (by default, notifications from $CMUX_SURFACE_ID
+                                     are excluded)
+
+            Examples:
+              cmux wait --timeout 30
+              cmux wait --workspace workspace:1 --timeout 60
+              cmux wait --timeout 10 --include-self
+            """
         case "set-status":
             return """
             Usage: cmux set-status <key> <value> [flags]
@@ -6277,6 +6363,7 @@ struct CMUXCLI {
           notify --title <text> [--subtitle <text>] [--body <text>] [--workspace <id|ref>] [--surface <id|ref>]
           list-notifications
           clear-notifications
+          wait [--timeout <seconds>] [--batch <ms>] [--workspace <id|ref>] [--include-self]
           claude-hook <session-start|stop|notification> [--workspace <id|ref>] [--surface <id|ref>]
 
           # sidebar metadata commands
