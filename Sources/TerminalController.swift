@@ -1157,6 +1157,8 @@ class TerminalController {
             return v2Ok(id: id, result: self.v2NotificationList())
         case "notification.clear":
             return v2Result(id: id, self.v2NotificationClear())
+        case "notification.wait":
+            return v2Result(id: id, self.v2NotificationWait(params: params))
 
         // App focus
         case "app.focus_override.set":
@@ -1473,6 +1475,7 @@ class TerminalController {
             "notification.create_for_target",
             "notification.list",
             "notification.clear",
+            "notification.wait",
             "app.focus_override.set",
             "app.simulate_active",
             "browser.open_split",
@@ -4706,6 +4709,98 @@ class TerminalController {
             TerminalNotificationStore.shared.clearAll()
         }
         return .ok([:])
+    }
+
+    private func v2NotificationWait(params: [String: Any]) -> V2CallResult {
+        let pollTimeoutMs = min(max(v2Int(params, "poll_timeout_ms") ?? 10000, 100), 12000)
+        let batchMs = min(max(v2Int(params, "batch_ms") ?? 200, 0), 5000)
+        let workspaceFilter = v2UUID(params, "workspace_id")
+        let excludeSurface = v2UUID(params, "exclude_surface_id")
+
+        // Snapshot current notification IDs
+        let existingIds: Set<UUID> = DispatchQueue.main.sync {
+            Set(TerminalNotificationStore.shared.notifications.map { $0.id })
+        }
+
+        let pollInterval: TimeInterval = 0.05
+        let deadline = Date().addingTimeInterval(Double(pollTimeoutMs) / 1000.0)
+        var firstSeen: Date?
+
+        while Date() < deadline {
+            let newNotifications: [TerminalNotification] = DispatchQueue.main.sync {
+                TerminalNotificationStore.shared.notifications.filter { n in
+                    guard !existingIds.contains(n.id) else { return false }
+                    if let ws = workspaceFilter, n.tabId != ws { return false }
+                    if let ex = excludeSurface, n.surfaceId == ex { return false }
+                    return true
+                }
+            }
+
+            if !newNotifications.isEmpty {
+                if firstSeen == nil {
+                    firstSeen = Date()
+                }
+                // Continue polling for batch_ms to collect more
+                if Date().timeIntervalSince(firstSeen!) >= Double(batchMs) / 1000.0 {
+                    // Mark returned notifications as read and build response
+                    let items: [[String: Any]] = DispatchQueue.main.sync {
+                        let ids = newNotifications.map { $0.id }
+                        for id in ids {
+                            TerminalNotificationStore.shared.markRead(id: id)
+                        }
+                        let formatter = ISO8601DateFormatter()
+                        return newNotifications.map { n in
+                            [
+                                "id": n.id.uuidString,
+                                "workspace_id": n.tabId.uuidString,
+                                "surface_id": v2OrNull(n.surfaceId?.uuidString),
+                                "title": n.title,
+                                "subtitle": n.subtitle,
+                                "body": n.body,
+                                "created_at": formatter.string(from: n.createdAt),
+                                "is_read": true,
+                            ]
+                        }
+                    }
+                    return .ok(["notifications": items, "timed_out": false])
+                }
+            }
+
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(pollInterval))
+        }
+
+        // If we collected notifications during the batch window but hit the poll deadline
+        if firstSeen != nil {
+            let finalNotifications: [[String: Any]] = DispatchQueue.main.sync {
+                let current = TerminalNotificationStore.shared.notifications.filter { n in
+                    guard !existingIds.contains(n.id) else { return false }
+                    if let ws = workspaceFilter, n.tabId != ws { return false }
+                    if let ex = excludeSurface, n.surfaceId == ex { return false }
+                    return true
+                }
+                let formatter = ISO8601DateFormatter()
+                for n in current {
+                    TerminalNotificationStore.shared.markRead(id: n.id)
+                }
+                return current.map { n in
+                    [
+                        "id": n.id.uuidString,
+                        "workspace_id": n.tabId.uuidString,
+                        "surface_id": v2OrNull(n.surfaceId?.uuidString),
+                        "title": n.title,
+                        "subtitle": n.subtitle,
+                        "body": n.body,
+                        "created_at": formatter.string(from: n.createdAt),
+                        "is_read": true,
+                    ]
+                }
+            }
+            if !finalNotifications.isEmpty {
+                return .ok(["notifications": finalNotifications, "timed_out": false])
+            }
+        }
+
+        return .ok(["notifications": [] as [Any], "timed_out": true])
     }
 
     // MARK: - V2 App Focus Methods
